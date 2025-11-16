@@ -34,7 +34,7 @@ function getVendorArchitecture(): string | null {
       // Until then, 32-bit x86 is not supported to avoid a security bypass.
       logForDebugging(
         `[SeccompFilter] 32-bit x86 (ia32) is not currently supported due to missing socketcall() syscall blocking. ` +
-        `The current seccomp filter only blocks socket(AF_UNIX, ...), but on 32-bit x86, socketcall() can be used to bypass this.`,
+          `The current seccomp filter only blocks socket(AF_UNIX, ...), but on 32-bit x86, socketcall() can be used to bypass this.`,
         { level: 'error' },
       )
       return null
@@ -46,7 +46,6 @@ function getVendorArchitecture(): string | null {
   }
 }
 
-
 /**
  * Get the path to a pre-generated BPF filter file from the vendor directory
  * Returns the path if it exists, null otherwise
@@ -55,11 +54,11 @@ function getVendorArchitecture(): string | null {
  * - vendor/seccomp/{x64,arm64}/unix-block.bpf
  *
  * Tries multiple paths for resilience:
- * 1. ../../vendor/seccomp/{arch}/unix-block.bpf (package root - standard npm installs)
- * 2. ../vendor/seccomp/{arch}/unix-block.bpf (dist/vendor - for bundlers)
+ * 1. vendor/seccomp/{arch}/unix-block.bpf (bundled - when bundled into consuming packages)
+ * 2. ../../vendor/seccomp/{arch}/unix-block.bpf (package root - standard npm installs)
+ * 3. ../vendor/seccomp/{arch}/unix-block.bpf (dist/vendor - for bundlers)
  */
 export function getPreGeneratedBpfPath(): string | null {
-
   // Determine architecture
   const arch = getVendorArchitecture()
   if (!arch) {
@@ -78,8 +77,9 @@ export function getPreGeneratedBpfPath(): string | null {
 
   // Try paths in order of preference
   const pathsToTry = [
+    join(baseDir, relativePath), // bundled: same directory as bundle (e.g., when bundled into claude-cli)
     join(baseDir, '..', '..', relativePath), // package root: vendor/seccomp/...
-    join(baseDir, '..', relativePath),       // dist: dist/vendor/seccomp/...
+    join(baseDir, '..', relativePath), // dist: dist/vendor/seccomp/...
   ]
 
   for (const bpfPath of pathsToTry) {
@@ -105,8 +105,9 @@ export function getPreGeneratedBpfPath(): string | null {
  * - vendor/seccomp/{x64,arm64}/apply-seccomp
  *
  * Tries multiple paths for resilience:
- * 1. ../../vendor/seccomp/{arch}/apply-seccomp (package root - standard npm installs)
- * 2. ../vendor/seccomp/{arch}/apply-seccomp (dist/vendor - for bundlers)
+ * 1. vendor/seccomp/{arch}/apply-seccomp (bundled - when bundled into consuming packages)
+ * 2. ../../vendor/seccomp/{arch}/apply-seccomp (package root - standard npm installs)
+ * 3. ../vendor/seccomp/{arch}/apply-seccomp (dist/vendor - for bundlers)
  */
 export function getApplySeccompBinaryPath(): string | null {
   // Determine architecture
@@ -118,7 +119,9 @@ export function getApplySeccompBinaryPath(): string | null {
     return null
   }
 
-  logForDebugging(`[SeccompFilter] Looking for apply-seccomp binary for architecture: ${arch}`)
+  logForDebugging(
+    `[SeccompFilter] Looking for apply-seccomp binary for architecture: ${arch}`,
+  )
 
   // Try to locate the binary with fallback paths
   // Path is relative to the compiled code location (dist/sandbox/)
@@ -127,8 +130,9 @@ export function getApplySeccompBinaryPath(): string | null {
 
   // Try paths in order of preference
   const pathsToTry = [
+    join(baseDir, relativePath), // bundled: same directory as bundle (e.g., when bundled into claude-cli)
     join(baseDir, '..', '..', relativePath), // package root: vendor/seccomp/...
-    join(baseDir, '..', relativePath),       // dist: dist/vendor/seccomp/...
+    join(baseDir, '..', relativePath), // dist: dist/vendor/seccomp/...
   ]
 
   for (const binaryPath of pathsToTry) {
@@ -145,7 +149,6 @@ export function getApplySeccompBinaryPath(): string | null {
   )
   return null
 }
-
 
 /**
  * Get the path to a pre-generated seccomp BPF filter that blocks Unix domain socket creation
@@ -194,4 +197,3 @@ export function generateSeccompFilter(): string | null {
 export function cleanupSeccompFilter(_filterPath: string): void {
   // No-op: pre-generated BPF files are never cleaned up
 }
-

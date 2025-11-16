@@ -2,6 +2,7 @@ import { createHttpProxyServer } from './http-proxy.js'
 import { createSocksProxyServer } from './socks-proxy.js'
 import type { SocksProxyWrapper } from './socks-proxy.js'
 import { logForDebugging } from '../utils/debug.js'
+import { cloneDeep } from 'lodash-es'
 import { getPlatform, type Platform } from '../utils/platform.js'
 import * as fs from 'fs'
 import type { SandboxRuntimeConfig } from './sandbox-config.js'
@@ -15,6 +16,7 @@ import {
   wrapCommandWithSandboxLinux,
   initializeLinuxNetworkBridge,
   type LinuxNetworkBridgeContext,
+  hasLinuxSandboxDependenciesSync,
 } from './linux-sandbox-utils.js'
 import {
   wrapCommandWithSandboxMacOS,
@@ -25,6 +27,7 @@ import {
   containsGlobChars,
   removeTrailingGlobSuffix,
 } from './sandbox-utils.js'
+import { hasRipgrepSync } from '../utils/ripgrep.js'
 import { SandboxViolationStore } from './sandbox-violation-store.js'
 import { EOL } from 'node:os'
 
@@ -46,7 +49,6 @@ let initializationPromise: Promise<HostNetworkManagerContext> | undefined
 let cleanupRegistered = false
 let logMonitorShutdown: (() => void) | undefined
 const sandboxViolationStore = new SandboxViolationStore()
-
 // ============================================================================
 // Private Helper Functions (not exported)
 // ============================================================================
@@ -195,13 +197,29 @@ async function initialize(
   sandboxAskCallback?: SandboxAskCallback,
   enableLogMonitor = false,
 ): Promise<void> {
-  // Store config for use by other functions
-  config = runtimeConfig
-
   // Return if already initializing
   if (initializationPromise) {
     await initializationPromise
     return
+  }
+
+  // Store config for use by other functions
+  config = runtimeConfig
+
+  // Check dependencies now that we have config with ripgrep info
+  if (!checkDependencies()) {
+    const platform = getPlatform()
+    let errorMessage = 'Sandbox dependencies are not available on this system.'
+
+    if (platform === 'linux') {
+      errorMessage += ' Required: ripgrep (rg), bubblewrap (bwrap), and socat.'
+    } else if (platform === 'macos') {
+      errorMessage += ' Required: ripgrep (rg).'
+    } else {
+      errorMessage += ` Platform '${platform}' is not supported.`
+    }
+
+    throw new Error(errorMessage)
   }
 
   // Start log monitor for macOS if enabled
@@ -219,11 +237,26 @@ async function initialize(
   // Initialize network infrastructure
   initializationPromise = (async () => {
     try {
-      // Start proxy servers in parallel
-      const [httpProxyPort, socksProxyPort] = await Promise.all([
-        startHttpProxyServer(sandboxAskCallback),
-        startSocksProxyServer(sandboxAskCallback),
-      ])
+      // Conditionally start proxy servers based on config
+      let httpProxyPort: number
+      if (config.network.httpProxyPort !== undefined) {
+        // Use external HTTP proxy (don't start a server)
+        httpProxyPort = config.network.httpProxyPort
+        logForDebugging(`Using external HTTP proxy on port ${httpProxyPort}`)
+      } else {
+        // Start local HTTP proxy
+        httpProxyPort = await startHttpProxyServer(sandboxAskCallback)
+      }
+
+      let socksProxyPort: number
+      if (config.network.socksProxyPort !== undefined) {
+        // Use external SOCKS proxy (don't start a server)
+        socksProxyPort = config.network.socksProxyPort
+        logForDebugging(`Using external SOCKS proxy on port ${socksProxyPort}`)
+      } else {
+        // Start local SOCKS proxy
+        socksProxyPort = await startSocksProxyServer(sandboxAskCallback)
+      }
 
       // Initialize platform-specific infrastructure
       let linuxBridge: LinuxNetworkBridgeContext | undefined
@@ -268,6 +301,47 @@ function isSandboxingEnabled(): boolean {
   return config !== undefined
 }
 
+/**
+ * Check if all sandbox dependencies are available for the current platform
+ * @param ripgrepConfig - Optional ripgrep configuration to check. If not provided, uses config from initialization or defaults to 'rg'
+ * @returns true if all dependencies are available, false otherwise
+ */
+function checkDependencies(ripgrepConfig?: {
+  command: string
+  args?: string[]
+}): boolean {
+  const platform = getPlatform()
+
+  // Check platform support
+  if (!isSupportedPlatform(platform)) {
+    return false
+  }
+
+  // Determine which ripgrep to check:
+  // 1. Parameter takes precedence
+  // 2. Then config from initialization
+  // 3. Finally default to 'rg'
+  const rgToCheck = ripgrepConfig ?? config?.ripgrep
+
+  // Check ripgrep - only check 'rg' if no custom command is configured
+  // If custom command is provided, we trust it exists (will fail naturally if not)
+  const hasCustomRipgrep = rgToCheck?.command !== undefined
+  if (!hasCustomRipgrep) {
+    // Only check for default 'rg' command
+    if (!hasRipgrepSync()) {
+      return false
+    }
+  }
+
+  // Platform-specific dependency checks
+  if (platform === 'linux') {
+    const allowAllUnixSockets = config?.network?.allowAllUnixSockets ?? false
+    return hasLinuxSandboxDependenciesSync(allowAllUnixSockets)
+  }
+
+  // macOS only needs ripgrep (already checked above)
+  return true
+}
 
 function getFsReadConfig(): FsReadRestrictionConfig {
   if (!config) {
@@ -360,6 +434,10 @@ function getEnableWeakerNestedSandbox(): boolean | undefined {
   return config?.enableWeakerNestedSandbox
 }
 
+function getRipgrepConfig(): { command: string; args?: string[] } {
+  return config?.ripgrep ?? { command: 'rg' }
+}
+
 function getProxyPort(): number | undefined {
   return managerContext?.httpProxyPort
 }
@@ -423,6 +501,7 @@ async function wrapWithSandbox(
         allowLocalBinding: getAllowLocalBinding(),
         ignoreViolations: getIgnoreViolations(),
         binShell,
+        ripgrepConfig: getRipgrepConfig(),
       })
 
     case 'linux':
@@ -439,6 +518,7 @@ async function wrapWithSandbox(
         enableWeakerNestedSandbox: getEnableWeakerNestedSandbox(),
         allowAllUnixSockets: getAllowAllUnixSockets(),
         binShell,
+        ripgrepConfig: getRipgrepConfig(),
       })
 
     default:
@@ -447,6 +527,24 @@ async function wrapWithSandbox(
         `Sandbox configuration is not supported on platform: ${platform}`,
       )
   }
+}
+
+/**
+ * Get the current sandbox configuration
+ * @returns The current configuration, or undefined if not initialized
+ */
+function getConfig(): SandboxRuntimeConfig | undefined {
+  return config
+}
+
+/**
+ * Update the sandbox configuration
+ * @param newConfig - The new configuration to use
+ */
+function updateConfig(newConfig: SandboxRuntimeConfig): void {
+  // Deep clone the config to avoid mutations
+  config = cloneDeep(newConfig)
+  logForDebugging('Sandbox configuration updated')
 }
 
 async function reset(): Promise<void> {
@@ -474,26 +572,30 @@ async function reset(): Promise<void> {
         logForDebugging('Sent SIGTERM to HTTP bridge process')
 
         // Wait for process to exit
-        exitPromises.push(new Promise<void>((resolve) => {
-          httpBridgeProcess.once('exit', () => {
-            logForDebugging('HTTP bridge process exited')
-            resolve()
-          })
-          // Timeout after 5 seconds
-          setTimeout(() => {
-            if (!httpBridgeProcess.killed) {
-              logForDebugging('HTTP bridge did not exit, forcing SIGKILL', { level: 'warn' })
-              try {
-                if (httpBridgeProcess.pid) {
-                  process.kill(httpBridgeProcess.pid, 'SIGKILL')
+        exitPromises.push(
+          new Promise<void>(resolve => {
+            httpBridgeProcess.once('exit', () => {
+              logForDebugging('HTTP bridge process exited')
+              resolve()
+            })
+            // Timeout after 5 seconds
+            setTimeout(() => {
+              if (!httpBridgeProcess.killed) {
+                logForDebugging('HTTP bridge did not exit, forcing SIGKILL', {
+                  level: 'warn',
+                })
+                try {
+                  if (httpBridgeProcess.pid) {
+                    process.kill(httpBridgeProcess.pid, 'SIGKILL')
+                  }
+                } catch {
+                  // Process may have already exited
                 }
-              } catch {
-                // Process may have already exited
               }
-            }
-            resolve()
-          }, 5000)
-        }))
+              resolve()
+            }, 5000)
+          }),
+        )
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ESRCH') {
           logForDebugging(`Error killing HTTP bridge: ${err}`, {
@@ -510,26 +612,30 @@ async function reset(): Promise<void> {
         logForDebugging('Sent SIGTERM to SOCKS bridge process')
 
         // Wait for process to exit
-        exitPromises.push(new Promise<void>((resolve) => {
-          socksBridgeProcess.once('exit', () => {
-            logForDebugging('SOCKS bridge process exited')
-            resolve()
-          })
-          // Timeout after 5 seconds
-          setTimeout(() => {
-            if (!socksBridgeProcess.killed) {
-              logForDebugging('SOCKS bridge did not exit, forcing SIGKILL', { level: 'warn' })
-              try {
-                if (socksBridgeProcess.pid) {
-                  process.kill(socksBridgeProcess.pid, 'SIGKILL')
+        exitPromises.push(
+          new Promise<void>(resolve => {
+            socksBridgeProcess.once('exit', () => {
+              logForDebugging('SOCKS bridge process exited')
+              resolve()
+            })
+            // Timeout after 5 seconds
+            setTimeout(() => {
+              if (!socksBridgeProcess.killed) {
+                logForDebugging('SOCKS bridge did not exit, forcing SIGKILL', {
+                  level: 'warn',
+                })
+                try {
+                  if (socksBridgeProcess.pid) {
+                    process.kill(socksBridgeProcess.pid, 'SIGKILL')
+                  }
+                } catch {
+                  // Process may have already exited
                 }
-              } catch {
-                // Process may have already exited
               }
-            }
-            resolve()
-          }, 5000)
-        }))
+              resolve()
+            }, 5000)
+          }),
+        )
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ESRCH') {
           logForDebugging(`Error killing SOCKS bridge: ${err}`, {
@@ -566,7 +672,7 @@ async function reset(): Promise<void> {
     }
   }
 
-  // Close servers in parallel
+  // Close servers in parallel (only if they exist, i.e., were started by us)
   const closePromises: Promise<void>[] = []
 
   if (httpProxyServer) {
@@ -681,6 +787,10 @@ export interface ISandboxManager {
   ): Promise<void>
   isSupportedPlatform(platform: Platform): boolean
   isSandboxingEnabled(): boolean
+  checkDependencies(ripgrepConfig?: {
+    command: string
+    args?: string[]
+  }): boolean
   getFsReadConfig(): FsReadRestrictionConfig
   getFsWriteConfig(): FsWriteRestrictionConfig
   getNetworkRestrictionConfig(): NetworkRestrictionConfig
@@ -696,6 +806,8 @@ export interface ISandboxManager {
   getSandboxViolationStore(): SandboxViolationStore
   annotateStderrWithSandboxFailures(command: string, stderr: string): string
   getLinuxGlobPatternWarnings(): string[]
+  getConfig(): SandboxRuntimeConfig | undefined
+  updateConfig(newConfig: SandboxRuntimeConfig): void
   reset(): Promise<void>
 }
 
@@ -711,6 +823,7 @@ export const SandboxManager: ISandboxManager = {
   initialize,
   isSupportedPlatform,
   isSandboxingEnabled,
+  checkDependencies,
   getFsReadConfig,
   getFsWriteConfig,
   getNetworkRestrictionConfig,
@@ -727,4 +840,6 @@ export const SandboxManager: ISandboxManager = {
   getSandboxViolationStore,
   annotateStderrWithSandboxFailures,
   getLinuxGlobPatternWarnings,
+  getConfig,
+  updateConfig,
 } as const
